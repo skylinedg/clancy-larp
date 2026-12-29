@@ -1,0 +1,336 @@
+name: Fork Verify (isolated PR validation)
+
+on:
+  push:
+    branches:
+      - "ci-verify/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  BASE_SHA: "1de46de96969a6ab97155fa837d1257fac63d0c0"
+  PR_BRANCH: "fix/native-crash-log-build"
+
+jobs:
+  verify:
+    name: Windows verification (isolated diff)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify branch isolation & diff scope
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "::error::$1"
+            {
+              echo ""
+              echo "**FAILED:** $1"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          case "${GITHUB_REF_NAME:-}" in
+            ci-verify/*) ;;
+            *) fail "Workflow must run from a ci-verify/* branch (got '${GITHUB_REF_NAME:-}')." ;;
+          esac
+
+          git fetch --no-tags origin "+refs/heads/${PR_BRANCH}:refs/remotes/origin/${PR_BRANCH}"
+
+          base="$BASE_SHA"
+          ci_head="$(git rev-parse HEAD)"
+          pr_head="$(git rev-parse HEAD~1)"
+          pr_remote="$(git rev-parse "origin/${PR_BRANCH}")"
+
+          echo "BASE_SHA=$base"
+          echo "CI_HEAD=$ci_head"
+          echo "PR_HEAD=$pr_head"
+          echo "ORIGIN_${PR_BRANCH}=$pr_remote"
+
+          # 1. Base must be an ancestor of the PR commit.
+          git merge-base --is-ancestor "$base" HEAD~1 \
+            || fail "BASE_SHA ($base) is not an ancestor of HEAD~1 ($pr_head)."
+
+          # 2. HEAD~1 must be byte-identical to origin/fix/native-crash-log-build.
+          [[ "$pr_head" == "$pr_remote" ]] \
+            || fail "HEAD~1 ($pr_head) diverges from origin/${PR_BRANCH} ($pr_remote)."
+
+          # 3. Exactly one commit between BASE_SHA and HEAD~1.
+          commit_count="$(git rev-list --count "$base..HEAD~1")"
+          [[ "$commit_count" == "1" ]] \
+            || fail "Expected exactly 1 commit in BASE_SHA..HEAD~1, found $commit_count."
+
+          # 4. Exact 8-file diff scope (6 M + 2 A) for the PR commit.
+          expected_scope="$(printf 'A\tnative/crates/clancy-native-loader/tests/crash_build_header.rs\nA\tnative/crates/clancy-native-loader/tests/crash_without_build.rs\nM\tapps/clancy-launcher/src/services.rs\nM\tapps/clancy/src/report_bundle/crashlog.rs\nM\tapps/clancy/src/report_bundle/public.rs\nM\tnative/crates/clancy-native-loader/src/crash.rs\nM\tnative/crates/clancy-native-loader/src/lib.rs\nM\tnative/crates/clancy-native-pc/src/start.rs' | LC_ALL=C sort)"
+          actual_scope="$(git diff --name-status --no-renames "$base..HEAD~1" | LC_ALL=C sort)"
+          if [[ "$actual_scope" != "$expected_scope" ]]; then
+            printf 'Expected scope:\n%s\nActual scope:\n%s\n' "$expected_scope" "$actual_scope"
+            fail "Diff BASE_SHA..HEAD~1 does not match the exact 8-file scope (6 M + 2 A)."
+          fi
+
+          # 5. The single top commit must add only .github/workflows/fork-verify.yml.
+          expected_top="$(printf 'A\t.github/workflows/fork-verify.yml')"
+          actual_top="$(git diff --name-status --no-renames HEAD~1..HEAD)"
+          if [[ "$actual_top" != "$expected_top" ]]; then
+            printf 'Expected top-commit diff:\n%s\nActual top-commit diff:\n%s\n' "$expected_top" "$actual_top"
+            fail "HEAD commit must add only .github/workflows/fork-verify.yml."
+          fi
+
+          # 6. The workflow file must NOT exist at the PR commit (HEAD~1).
+          if git cat-file -e "HEAD~1:.github/workflows/fork-verify.yml" 2>/dev/null; then
+            fail ".github/workflows/fork-verify.yml exists at HEAD~1; the PR branch must stay clean."
+          fi
+
+          # 7. At HEAD~1, .github/workflows must contain only the two upstream workflows.
+          expected_workflows="$(printf '.github/workflows/donors.yml\n.github/workflows/release-discord.yml')"
+          actual_workflows="$(git ls-tree -r --name-only HEAD~1 .github/workflows | LC_ALL=C sort)"
+          if [[ "$actual_workflows" != "$expected_workflows" ]]; then
+            printf 'Expected upstream workflows:\n%s\nActual workflows:\n%s\n' "$expected_workflows" "$actual_workflows"
+            fail "HEAD~1 .github/workflows must contain only donors.yml and release-discord.yml."
+          fi
+
+          echo "All branch isolation & diff scope checks passed."
+
+          {
+            echo "## Fork verification — branch isolation & diff scope"
+            echo ""
+            echo "| Item | SHA / value |"
+            echo "|---|---|"
+            echo "| BASE_SHA | \`$base\` |"
+            echo "| PR HEAD (HEAD~1) | \`$pr_head\` |"
+            echo "| origin/${PR_BRANCH} | \`$pr_remote\` |"
+            echo "| CI workflow commit (HEAD) | \`$ci_head\` |"
+            echo "| Commits in BASE_SHA..HEAD~1 | $commit_count |"
+            echo "| Scope check | 8 files exactly (6 M + 2 A) |"
+            echo "| Top commit check | A .github/workflows/fork-verify.yml only |"
+            echo "| Workflow absent at HEAD~1 | yes |"
+            echo "| Upstream workflows at HEAD~1 | donors.yml, release-discord.yml only |"
+            echo ""
+            echo "### git log --format=\"%H %s\" BASE_SHA..HEAD"
+            echo ""
+            echo '```text'
+            git log --format="%H %s" "$base..HEAD"
+            echo '```'
+            echo ""
+            echo "### git diff --name-status --no-renames BASE_SHA..HEAD~1"
+            echo ""
+            echo '```text'
+            git diff --name-status --no-renames "$base..HEAD~1"
+            echo '```'
+            echo ""
+            echo "### git diff --name-status --no-renames HEAD~1..HEAD"
+            echo ""
+            echo '```text'
+            git diff --name-status --no-renames HEAD~1..HEAD
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Toolchain info
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+          rustfmt --version
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            native/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'native/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Format check (informational baseline, non-blocking)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          {
+            echo "## Format check (informational, non-blocking)"
+            echo ""
+            echo "Upstream baseline at \`$BASE_SHA\` is not rustfmt-clean under \`rustfmt.toml\` (\`max_width = 100\`): most pre-existing \`.rs\` files fail \`cargo fmt --check\`, including target files."
+            echo "This step is informational only; \`cargo fmt\` must not reformat the repository or widen the diff."
+            echo ""
+            echo '```text'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          cargo fmt --all -- --check > "$RUNNER_TEMP/fmt-check.log" 2>&1
+          rc=$?
+          echo "cargo fmt --all -- --check exit code: $rc (non-blocking)"
+          head -n 100 "$RUNNER_TEMP/fmt-check.log" || true
+
+          {
+            echo '```'
+            echo ""
+            echo "Exit code: $rc (non-blocking)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Clippy (affected packages, changed-files gate)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # --no-deps: lint only the selected packages. The upstream baseline has
+          # pre-existing warnings outside the 8 changed files (e.g. clancy-shader
+          # deps and clancy-launcher/src/ui/page_quality.rs:322 collapsible_if).
+          # This gate fails on any cargo error and on any warning/error whose
+          # primary span is one of the 8 files changed by Contribution #1.
+          cat > "$RUNNER_TEMP/check_clippy.py" <<'PY'
+          import json, sys
+
+          json_path, workspace, rc, summary_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+          targets = {
+              "apps/clancy-launcher/src/services.rs",
+              "apps/clancy/src/report_bundle/crashlog.rs",
+              "apps/clancy/src/report_bundle/public.rs",
+              "native/crates/clancy-native-loader/src/crash.rs",
+              "native/crates/clancy-native-loader/src/lib.rs",
+              "native/crates/clancy-native-loader/tests/crash_build_header.rs",
+              "native/crates/clancy-native-loader/tests/crash_without_build.rs",
+              "native/crates/clancy-native-pc/src/start.rs",
+          }
+
+          def norm(fn):
+              fn = (fn or "").replace("\\", "/")
+              cands = [fn]
+              for marker in ("native/crates/", "apps/", "crates/"):
+                  idx = fn.find(marker)
+                  if idx != -1:
+                      cands.append(fn[idx:])
+              cands.extend("native/" + c for c in list(cands) if c.startswith("crates/"))
+              for c in cands:
+                  if c in targets:
+                      return c
+              return cands[-1]
+
+          errors, scoped, elsewhere = [], [], {}
+          seen = set()
+          with open(json_path, encoding="utf-8", errors="replace") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line.startswith("{"):
+                      continue
+                  try:
+                      item = json.loads(line)
+                  except Exception:
+                      continue
+                  if item.get("reason") != "compiler-message":
+                      continue
+                  msg = item.get("message") or {}
+                  level = msg.get("level")
+                  if level not in ("warning", "error"):
+                      continue
+                  text = msg.get("message", "")
+                  spans = msg.get("spans") or []
+                  primary = [s for s in spans if s.get("is_primary")] or spans
+                  files = sorted({norm(s.get("file_name")) for s in primary})
+                  loc = ", ".join(
+                      f"{norm(s.get('file_name'))}:{s.get('line_start')}:{s.get('column_start')}"
+                      for s in primary
+                  )
+                  key = (level, text, loc)
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  entry = {"level": level, "message": text, "location": loc, "files": files}
+                  if level == "error":
+                      errors.append(entry)
+                  elif any(f in targets for f in files):
+                      scoped.append(entry)
+                  else:
+                      for f in files or ["<no-file>"]:
+                          elsewhere.setdefault(f, []).append(f"{loc}: {text}")
+
+          print(f"--- Clippy [{workspace}] (cargo exit code {rc}) ---")
+          ok = True
+          if rc != 0:
+              ok = False
+              print(f"ERROR: cargo clippy exited with code {rc} in workspace '{workspace}'.")
+          for e in errors:
+              ok = False
+              print(f"ERROR: {e['location']}: {e['message']}")
+          for e in scoped:
+              ok = False
+              print(f"IN-SCOPE WARNING: {e['location']}: {e['message']}")
+          if elsewhere:
+              total = sum(len(v) for v in elsewhere.values())
+              print(f"Pre-existing/out-of-scope warnings ignored for gate ({total}):")
+              for f, items in sorted(elsewhere.items()):
+                  print(f"  {f}: {len(items)}")
+                  for it in items[:5]:
+                      print(f"    {it}")
+          with open(summary_path, "a", encoding="utf-8") as summary:
+              summary.write(f"### Clippy — {workspace}\n\n")
+              summary.write(f"- cargo exit code: {rc}\n")
+              summary.write(f"- errors: {len(errors)}\n")
+              summary.write(f"- warnings in the 8 changed files: {len(scoped)}\n")
+              summary.write(f"- out-of-scope/pre-existing warnings: {sum(len(v) for v in elsewhere.values())}\n")
+              for f, items in sorted(elsewhere.items()):
+                  summary.write(f"  - `{f}`: {len(items)}\n")
+              summary.write("\n")
+          if not ok:
+              sys.exit(1)
+          print(f"OK: Clippy [{workspace}] — no errors and no warnings in the 8 changed files.")
+          PY
+
+          summary="$GITHUB_STEP_SUMMARY"
+          echo "## Clippy (affected packages)" >> "$summary"
+          echo "" >> "$summary"
+
+          set +e
+          cargo clippy --no-deps --locked -p clancy-launcher -p clancy --all-targets --message-format=json > "$RUNNER_TEMP/clippy-root.json" 2> "$RUNNER_TEMP/clippy-root.err"
+          rc_root=$?
+          set -e
+          tail -n 40 "$RUNNER_TEMP/clippy-root.err" || true
+          python "$RUNNER_TEMP/check_clippy.py" "$RUNNER_TEMP/clippy-root.json" "root (clancy-launcher, clancy)" "$rc_root" "$summary"
+
+          set +e
+          cargo clippy --no-deps --manifest-path native/Cargo.toml --locked -p clancy-native-loader -p clancy-native-pc --all-targets --message-format=json > "$RUNNER_TEMP/clippy-native.json" 2> "$RUNNER_TEMP/clippy-native.err"
+          rc_native=$?
+          set -e
+          tail -n 40 "$RUNNER_TEMP/clippy-native.err" || true
+          python "$RUNNER_TEMP/check_clippy.py" "$RUNNER_TEMP/clippy-native.json" "native (clancy-native-loader, clancy-native-pc)" "$rc_native" "$summary"
+
+      - name: Tests (focused packages)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p clancy-launcher services
+          cargo test --locked -p clancy report_bundle
+          cargo test --manifest-path native/Cargo.toml --locked -p clancy-native-loader --lib crash
+          cargo test --manifest-path native/Cargo.toml --locked -p clancy-native-loader --test crash_build_header --test crash_without_build
+          cargo test --manifest-path native/Cargo.toml --locked -p clancy-native-pc --lib start::tests
+
+      - name: Verify integration test targets contain tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in crash_build_header crash_without_build; do
+            out="$(cargo test --manifest-path native/Cargo.toml --locked -p clancy-native-loader --test "$target" -- --list)"
+            echo "$out"
+            count="$(printf '%s\n' "$out" | grep -c ': test$' || true)"
+            if [[ "$count" -lt 1 ]]; then
+              echo "::error::Integration test target '$target' contains 0 tests."
+              exit 1
+            fi
+            echo "Integration target '$target' exposes $count test(s)."
+          done
