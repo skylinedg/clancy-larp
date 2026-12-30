@@ -1,0 +1,636 @@
+name: Fork Verify C4 (isolated docs validation)
+
+on:
+  push:
+    branches:
+      - "ci-verify/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-verify-c04-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_SHA: "70536370e42df072d18ccc0ca7bb4ecc72480ffe"
+  EXPECTED_PR_SHA: "329f7a4c09adbc68ee674961c1c0f34ea7c11a00"
+  PR_BRANCH: "docs/v3-native-alignment"
+
+jobs:
+  verify:
+    name: Windows verification (docs-only isolated diff)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify branch isolation & exact diff scope
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "::error::$1"
+            {
+              echo ""
+              echo "**FAILED:** $1"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          case "${GITHUB_REF_NAME:-}" in
+            ci-verify/*) ;;
+            *) fail "Workflow must run from a ci-verify/* branch (got '${GITHUB_REF_NAME:-}')." ;;
+          esac
+
+          git fetch --no-tags origin "+refs/heads/${PR_BRANCH}:refs/remotes/origin/${PR_BRANCH}"
+
+          base="$BASE_SHA"
+          ci_head="$(git rev-parse HEAD)"
+          pr_head="$(git rev-parse HEAD~1)"
+          pr_remote="$(git rev-parse "origin/${PR_BRANCH}")"
+
+          echo "BASE_SHA=$base"
+          echo "EXPECTED_PR_SHA=$EXPECTED_PR_SHA"
+          echo "CI_HEAD=$ci_head"
+          echo "PR_HEAD=$pr_head"
+          echo "ORIGIN_${PR_BRANCH}=$pr_remote"
+
+          git merge-base --is-ancestor "$base" HEAD~1 \
+            || fail "BASE_SHA ($base) is not an ancestor of HEAD~1 ($pr_head)."
+
+          [[ "$pr_head" == "$EXPECTED_PR_SHA" ]] \
+            || fail "HEAD~1 ($pr_head) differs from EXPECTED_PR_SHA ($EXPECTED_PR_SHA)."
+
+          [[ "$pr_head" == "$pr_remote" ]] \
+            || fail "HEAD~1 ($pr_head) differs from origin/${PR_BRANCH} ($pr_remote)."
+
+          commit_count="$(git rev-list --count "$base..HEAD~1")"
+          [[ "$commit_count" == "1" ]] \
+            || fail "Expected exactly 1 commit in BASE_SHA..HEAD~1, found $commit_count."
+
+          expected_files="$(printf '%s\n' README.md README.pt-BR.md launcher/LEIA-ME.txt native/docs/CLANCY_FEATURES.md native/docs/F1_MENU.md tools/package.ps1 | LC_ALL=C sort)"
+          actual_files="$(git diff --name-only "$base..HEAD~1" | LC_ALL=C sort)"
+          if [[ "$actual_files" != "$expected_files" ]]; then
+            printf 'Expected files:\n%s\nActual files:\n%s\n' "$expected_files" "$actual_files"
+            fail "Diff BASE_SHA..HEAD~1 does not contain exactly the 6 expected files."
+          fi
+
+          expected_status="$(printf 'M\tREADME.md\nM\tREADME.pt-BR.md\nM\tlauncher/LEIA-ME.txt\nM\tnative/docs/CLANCY_FEATURES.md\nM\tnative/docs/F1_MENU.md\nM\ttools/package.ps1' | LC_ALL=C sort)"
+          actual_status="$(git diff --name-status --no-renames "$base..HEAD~1" | LC_ALL=C sort)"
+          if [[ "$actual_status" != "$expected_status" ]]; then
+            printf 'Expected status:\n%s\nActual status:\n%s\n' "$expected_status" "$actual_status"
+            fail "Diff BASE_SHA..HEAD~1 must only modify the 6 expected files."
+          fi
+
+          expected_top="$(printf 'A\t.github/workflows/fork-verify-c04.yml')"
+          actual_top="$(git diff --name-status --no-renames HEAD~1..HEAD)"
+          if [[ "$actual_top" != "$expected_top" ]]; then
+            printf 'Expected top-commit diff:\n%s\nActual top-commit diff:\n%s\n' "$expected_top" "$actual_top"
+            fail "HEAD commit must add only .github/workflows/fork-verify-c04.yml."
+          fi
+
+          if git cat-file -e "HEAD~1:.github/workflows/fork-verify-c04.yml" 2>/dev/null; then
+            fail ".github/workflows/fork-verify-c04.yml exists at HEAD~1; the PR branch must stay clean."
+          fi
+
+          expected_workflows="$(printf '.github/workflows/donors.yml\n.github/workflows/release-discord.yml\n.github/workflows/triage.yml' | LC_ALL=C sort)"
+          actual_workflows="$(git ls-tree -r --name-only HEAD~1 .github/workflows | LC_ALL=C sort)"
+          if [[ "$actual_workflows" != "$expected_workflows" ]]; then
+            printf 'Expected upstream workflows:\n%s\nActual workflows:\n%s\n' "$expected_workflows" "$actual_workflows"
+            fail "HEAD~1 .github/workflows must contain only donors.yml, release-discord.yml and triage.yml."
+          fi
+
+          if ! git diff --check "$base..HEAD~1" > "$RUNNER_TEMP/diff-check.log" 2>&1; then
+            cat "$RUNNER_TEMP/diff-check.log"
+            fail "git diff --check BASE_SHA..HEAD~1 reported whitespace errors."
+          fi
+          if [[ -s "$RUNNER_TEMP/diff-check.log" ]]; then
+            cat "$RUNNER_TEMP/diff-check.log"
+            fail "git diff --check BASE_SHA..HEAD~1 produced output."
+          fi
+
+          echo "All branch isolation & diff scope checks passed."
+
+          {
+            echo "## Fork verification C4 - branch isolation & diff scope"
+            echo ""
+            echo "| Item | SHA / value |"
+            echo "|---|---|"
+            echo "| BASE_SHA | \`$base\` |"
+            echo "| EXPECTED_PR_SHA | \`$EXPECTED_PR_SHA\` |"
+            echo "| PR HEAD (HEAD~1) | \`$pr_head\` |"
+            echo "| origin/${PR_BRANCH} | \`$pr_remote\` |"
+            echo "| CI workflow commit (HEAD) | \`$ci_head\` |"
+            echo "| Commits in BASE_SHA..HEAD~1 | $commit_count |"
+            echo "| Diff files | 6 modified files exactly |"
+            echo "| Top commit check | A .github/workflows/fork-verify-c04.yml only |"
+            echo "| Workflow absent at HEAD~1 | yes |"
+            echo "| Upstream workflows at HEAD~1 | donors.yml, release-discord.yml, triage.yml only |"
+            echo "| git diff --check | 0 errors |"
+            echo ""
+            echo "### git diff --name-status --no-renames BASE_SHA..HEAD~1"
+            echo ""
+            echo '```text'
+            git diff --name-status --no-renames "$base..HEAD~1"
+            echo '```'
+            echo ""
+            echo "### git diff --name-status --no-renames HEAD~1..HEAD"
+            echo ""
+            echo '```text'
+            git diff --name-status --no-renames HEAD~1..HEAD
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: PowerShell AST parse (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $PWD 'tools\package.ps1'
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+          Write-Host "Shell: Windows PowerShell $($PSVersionTable.PSVersion)"
+          Write-Host "Parsed $path : tokens=$($tokens.Count), parse errors=$($errors.Count)"
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object {
+              Write-Host "PARSE ERROR: $($_.Message) at $($_.Extent.StartLineNumber):$($_.Extent.StartColumnNumber)"
+            }
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### PowerShell AST parse - Windows PowerShell 5.1'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ''
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- FAILED: $($errors.Count) parse error(s) in tools/package.ps1"
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### PowerShell AST parse - Windows PowerShell 5.1'
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ''
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- OK: 0 parse errors ($($tokens.Count) tokens) in tools/package.ps1"
+
+      - name: PowerShell AST parse (PowerShell 7 / pwsh)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $PWD 'tools\package.ps1'
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+          Write-Host "Shell: PowerShell $($PSVersionTable.PSVersion)"
+          Write-Host "Parsed $path : tokens=$($tokens.Count), parse errors=$($errors.Count)"
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object {
+              Write-Host "PARSE ERROR: $($_.Message) at $($_.Extent.StartLineNumber):$($_.Extent.StartColumnNumber)"
+            }
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### PowerShell AST parse - PowerShell 7 (pwsh)'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ''
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- FAILED: $($errors.Count) parse error(s) in tools/package.ps1"
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### PowerShell AST parse - PowerShell 7 (pwsh)'
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ''
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- OK: 0 parse errors ($($tokens.Count) tokens) in tools/package.ps1"
+
+      - name: Verify package.ps1 changes stay strictly inside $readme here-string
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/check_readme_scope.py" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          base, tip, summary_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          rel = "tools/package.ps1"
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, encoding="utf-8")
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("\n### $readme scope check\n\n")
+                  f.write(f"- FAILED: {msg}\n")
+              sys.exit(1)
+
+          def read_at(rev):
+              return git("show", f"{rev}:{rel}").splitlines()
+
+          def block_range(lines, label):
+              opens = [i + 1 for i, l in enumerate(lines) if l == "$readme = @'"]
+              if len(opens) != 1:
+                  fail(f"{label}: expected exactly one '$readme = @'' opener, found {len(opens)}.")
+              open_line = opens[0]
+              closes = [i + 1 for i, l in enumerate(lines) if i + 1 > open_line and l == "'@"]
+              if not closes:
+                  fail(f"{label}: closing '@ not found after line {open_line}.")
+              close_line = closes[0]
+              return open_line, close_line
+
+          base_lines = read_at(base)
+          tip_lines = read_at(tip)
+          b_open, b_close = block_range(base_lines, "BASE_SHA")
+          t_open, t_close = block_range(tip_lines, "HEAD~1")
+          if base_lines[b_open - 1] != tip_lines[t_open - 1] or base_lines[b_close - 1] != tip_lines[t_close - 1]:
+              fail("$readme delimiter lines changed between BASE_SHA and HEAD~1.")
+          if base_lines[b_open - 1] != "$readme = @'" or base_lines[b_close - 1] != "'@":
+              fail("$readme delimiters are not exactly '$readme = @'' and ''@'.")
+
+          diff = git("diff", "--unified=0", "--no-color", base, tip, "--", rel)
+          hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+          hunks = []
+          for line in diff.splitlines():
+              m = hunk_re.match(line)
+              if not m:
+                  continue
+              old_start = int(m.group(1))
+              old_count = int(m.group(2)) if m.group(2) is not None else 1
+              new_start = int(m.group(3))
+              new_count = int(m.group(4)) if m.group(4) is not None else 1
+              hunks.append((old_start, old_count, new_start, new_count))
+
+          if not hunks:
+              fail(f"No diff hunks found for {rel} between BASE_SHA and HEAD~1.")
+
+          inside_old = range(b_open + 1, b_close)
+          inside_new = range(t_open + 1, t_close)
+          for old_start, old_count, new_start, new_count in hunks:
+              for n in range(old_start, old_start + old_count):
+                  if n not in inside_old:
+                      fail(f"Changed old line {n} is outside $readme block lines {b_open + 1}..{b_close - 1}.")
+              for n in range(new_start, new_start + new_count):
+                  if n not in inside_new:
+                      fail(f"Changed new line {n} is outside $readme block lines {t_open + 1}..{t_close - 1}.")
+
+          tip_text = "\n".join(tip_lines)
+          expected_read = "$leia = [IO.File]::ReadAllText((Join-Path $repo 'launcher\\LEIA-ME.txt'), [Text.Encoding]::UTF8)"
+          expected_write = "[IO.File]::WriteAllText((Join-Path $Out 'LEIA-ME.txt'), $leia, [Text.UTF8Encoding]::new($true))"
+          if expected_read not in tip_text:
+              fail("Expected UTF-8 read line for launcher/LEIA-ME.txt is missing or changed in tools/package.ps1.")
+          if expected_write not in tip_text:
+              fail("Expected UTF-8 BOM write line for LEIA-ME.txt is missing or changed in tools/package.ps1.")
+
+          changed_lines = sum(oc for _, oc, _, _ in hunks)
+          print(f"OK: {changed_lines} old changed line(s) and all added new lines are strictly inside $readme; delimiters intact.")
+          with open(summary_path, "a", encoding="utf-8") as f:
+              f.write("\n### $readme scope check\n\n")
+              f.write(f"- BASE $readme block: lines {b_open}..{b_close} (interior {b_open + 1}..{b_close - 1})\n")
+              f.write(f"- HEAD~1 $readme block: lines {t_open}..{t_close} (interior {t_open + 1}..{t_close - 1})\n")
+              f.write(f"- Diff hunks checked: {len(hunks)}; every changed line strictly inside the block; delimiters '$readme = @'' and ''@' untouched\n")
+              f.write("- UTF-8 ReadAllText ([Text.Encoding]::UTF8) and BOM WriteAllText ([Text.UTF8Encoding]::new($true)) lines for launcher/LEIA-ME.txt are intact\n")
+          PY
+          python "$RUNNER_TEMP/check_readme_scope.py" "$BASE_SHA" "HEAD~1" "$GITHUB_STEP_SUMMARY"
+
+      - name: "UTF-8 real read & BOM round-trip on Windows (Windows PowerShell 5.1)"
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function U([string]$s) { return [regex]::Unescape($s) }
+          $checks = @(
+            @{
+              Path = 'launcher\LEIA-ME.txt'
+              Tokens = @((U 'Mem\u00f3ria'), (U 'cl\u00e1ssico'), (U 'N\u00c3O'), (U 'n\u00e3o'), (U 'S\u00f3'), (U 'c\u00f3pia'))
+            },
+            @{
+              Path = 'README.pt-BR.md'
+              Tokens = @((U 'Mem\u00f3ria'), (U 'cl\u00e1ssico'), (U 'N\u00e3o'), (U 'S\u00f3'), (U 'c\u00f3pia'))
+            }
+          )
+          $strict = [Text.UTF8Encoding]::new($false, $true)
+          $bom = [Text.UTF8Encoding]::new($true)
+          $summary = @('### UTF-8 real read & BOM round-trip - Windows PowerShell 5.1', '')
+          $shellName = "Windows PowerShell $($PSVersionTable.PSVersion)"
+          foreach ($check in $checks) {
+            $rel = $check.Path
+            $full = Join-Path $PWD $rel
+            $raw = [IO.File]::ReadAllBytes($full)
+            try {
+              [void]$strict.GetString($raw)
+            } catch {
+              Write-Host "ERROR: strict UTF-8 decode failed for $rel : $($_.Exception.Message)"
+              exit 1
+            }
+            $text = [IO.File]::ReadAllText($rel, [Text.Encoding]::UTF8)
+            if ($text.IndexOf([char]0xFFFD) -ge 0) {
+              Write-Host "ERROR: replacement character U+FFFD found after ReadAllText for $rel"
+              exit 1
+            }
+            $tmp = Join-Path $env:RUNNER_TEMP ("roundtrip-" + [IO.Path]::GetFileName($rel))
+            [IO.File]::WriteAllText($tmp, $text, [Text.UTF8Encoding]::new($true))
+            $out = [IO.File]::ReadAllBytes($tmp)
+            if ($out.Length -lt 3 -or $out[0] -ne 0xEF -or $out[1] -ne 0xBB -or $out[2] -ne 0xBF) {
+              Write-Host "ERROR: BOM missing in round-trip output for $rel"
+              exit 1
+            }
+            $back = [IO.File]::ReadAllText($tmp, [Text.Encoding]::UTF8)
+            if ($back.IndexOf([char]0xFFFD) -ge 0) {
+              Write-Host "ERROR: replacement character U+FFFD found after round-trip for $rel"
+              exit 1
+            }
+            if ($back -cne $text) {
+              Write-Host "ERROR: round-trip text differs from original for $rel"
+              exit 1
+            }
+            foreach ($token in $check.Tokens) {
+              if ($back.IndexOf($token, [StringComparison]::Ordinal) -lt 0) {
+                Write-Host "ERROR: required accented token missing after round-trip in $rel"
+                exit 1
+              }
+            }
+            $msg = "OK [$shellName]: $rel bytes=$($raw.Length) chars=$($text.Length); ReadAllText UTF8 -> WriteAllText UTF8 BOM -> ReadAllText exact round-trip; U+FFFD=0; accents preserved: $($check.Tokens.Count) tokens"
+            Write-Host $msg
+            $summary += "- $msg"
+          }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+
+      - name: "UTF-8 real read & BOM round-trip on Windows (PowerShell 7 / pwsh)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function U([string]$s) { return [regex]::Unescape($s) }
+          $checks = @(
+            @{
+              Path = 'launcher\LEIA-ME.txt'
+              Tokens = @((U 'Mem\u00f3ria'), (U 'cl\u00e1ssico'), (U 'N\u00c3O'), (U 'n\u00e3o'), (U 'S\u00f3'), (U 'c\u00f3pia'))
+            },
+            @{
+              Path = 'README.pt-BR.md'
+              Tokens = @((U 'Mem\u00f3ria'), (U 'cl\u00e1ssico'), (U 'N\u00e3o'), (U 'S\u00f3'), (U 'c\u00f3pia'))
+            }
+          )
+          $strict = [Text.UTF8Encoding]::new($false, $true)
+          $bom = [Text.UTF8Encoding]::new($true)
+          $summary = @('### UTF-8 real read & BOM round-trip - PowerShell 7 (pwsh)', '')
+          $shellName = "PowerShell $($PSVersionTable.PSVersion)"
+          foreach ($check in $checks) {
+            $rel = $check.Path
+            $full = Join-Path $PWD $rel
+            $raw = [IO.File]::ReadAllBytes($full)
+            try {
+              [void]$strict.GetString($raw)
+            } catch {
+              Write-Host "ERROR: strict UTF-8 decode failed for $rel : $($_.Exception.Message)"
+              exit 1
+            }
+            $text = [IO.File]::ReadAllText($rel, [Text.Encoding]::UTF8)
+            if ($text.IndexOf([char]0xFFFD) -ge 0) {
+              Write-Host "ERROR: replacement character U+FFFD found after ReadAllText for $rel"
+              exit 1
+            }
+            $tmp = Join-Path $env:RUNNER_TEMP ("roundtrip-" + [IO.Path]::GetFileName($rel))
+            [IO.File]::WriteAllText($tmp, $text, [Text.UTF8Encoding]::new($true))
+            $out = [IO.File]::ReadAllBytes($tmp)
+            if ($out.Length -lt 3 -or $out[0] -ne 0xEF -or $out[1] -ne 0xBB -or $out[2] -ne 0xBF) {
+              Write-Host "ERROR: BOM missing in round-trip output for $rel"
+              exit 1
+            }
+            $back = [IO.File]::ReadAllText($tmp, [Text.Encoding]::UTF8)
+            if ($back.IndexOf([char]0xFFFD) -ge 0) {
+              Write-Host "ERROR: replacement character U+FFFD found after round-trip for $rel"
+              exit 1
+            }
+            if ($back -cne $text) {
+              Write-Host "ERROR: round-trip text differs from original for $rel"
+              exit 1
+            }
+            foreach ($token in $check.Tokens) {
+              if ($back.IndexOf($token, [StringComparison]::Ordinal) -lt 0) {
+                Write-Host "ERROR: required accented token missing after round-trip in $rel"
+                exit 1
+              }
+            }
+            $msg = "OK [$shellName]: $rel bytes=$($raw.Length) chars=$($text.Length); ReadAllText UTF8 -> WriteAllText UTF8 BOM -> ReadAllText exact round-trip; U+FFFD=0; accents preserved: $($check.Tokens.Count) tokens"
+            Write-Host $msg
+            $summary += "- $msg"
+          }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+
+      - name: Validate clean UTF-8 in all 6 changed files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/check_utf8_all.py" <<'PY'
+          import codecs
+          import pathlib
+          import sys
+
+          files = [
+              "README.md",
+              "README.pt-BR.md",
+              "launcher/LEIA-ME.txt",
+              "native/docs/CLANCY_FEATURES.md",
+              "native/docs/F1_MENU.md",
+              "tools/package.ps1",
+          ]
+          summary_path = sys.argv[1]
+          lines = ["", "### Clean UTF-8 validation - 6 changed files", ""]
+          failed = False
+          for rel in files:
+              raw = pathlib.Path(rel).read_bytes()
+              problems = []
+              if raw.startswith(codecs.BOM_UTF8):
+                  problems.append("unexpected UTF-8 BOM")
+              try:
+                  text = raw.decode("utf-8", errors="strict")
+              except UnicodeDecodeError as exc:
+                  problems.append(f"invalid UTF-8: {exc}")
+                  text = ""
+              if "\ufffd" in text:
+                  problems.append("contains U+FFFD replacement character")
+              if "\x00" in text:
+                  problems.append("contains NUL byte")
+              if problems:
+                  failed = True
+                  msg = f"FAIL {rel}: " + "; ".join(problems)
+                  print(f"::error::{msg}")
+                  lines.append(f"- FAIL `{rel}`: " + "; ".join(problems))
+              else:
+                  msg = f"OK {rel}: valid UTF-8, no BOM, no U+FFFD, no NUL ({len(raw)} bytes, {len(text)} chars)"
+                  print(msg)
+                  lines.append(f"- OK `{rel}`: valid UTF-8, no BOM, no U+FFFD, no NUL ({len(raw)} bytes, {len(text)} chars)")
+          with open(summary_path, "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          if failed:
+              sys.exit(1)
+          PY
+          python "$RUNNER_TEMP/check_utf8_all.py" "$GITHUB_STEP_SUMMARY"
+
+      - name: Documentation links, duplicate tables & GeForce GTX factual checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/check_docs_facts.py" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import urllib.parse
+          from collections import Counter
+
+          root = pathlib.Path.cwd()
+          summary_path = sys.argv[1]
+          failures = []
+          notes = []
+
+          def read(rel):
+              return (root / rel).read_text(encoding="utf-8")
+
+          def fail(msg):
+              failures.append(msg)
+              print(f"::error::{msg}")
+
+          # 1. Relative Markdown links resolve to existing paths.
+          md_files = [
+              "README.md",
+              "README.pt-BR.md",
+              "native/docs/CLANCY_FEATURES.md",
+              "native/docs/F1_MENU.md",
+          ]
+          link_total = 0
+          link_per_file = []
+          for rel in md_files:
+              p = root / rel
+              text = read(rel)
+              text = re.sub(r"```.*?```", "", text, flags=re.S)
+              count = 0
+              for m in re.finditer(r"!?\[[^\]]*\]\(([^)\n]+)\)", text):
+                  raw = m.group(1).strip()
+                  if not raw:
+                      continue
+                  if raw.startswith("<") and ">" in raw:
+                      target = raw[1:raw.index(">")]
+                  else:
+                      target = re.split(r"\s+[\"']", raw)[0].strip()
+                  if not target or target.startswith(("#", "http://", "https://", "mailto:", "tel:")):
+                      continue
+                  path_part = urllib.parse.unquote(target.split("#")[0].split("?")[0])
+                  if not path_part:
+                      continue
+                  count += 1
+                  resolved = (p.parent / path_part).resolve()
+                  if not resolved.exists():
+                      fail(f"Broken relative Markdown link in {rel}: {target} -> {resolved}")
+              link_total += count
+              link_per_file.append(f"{rel}: {count}")
+          notes.append(f"Relative Markdown links checked: {link_total} across 4 files (" + "; ".join(link_per_file) + ")")
+
+          # 2. README crate table: no duplicate crate names or duplicate rows.
+          readme_lines = read("README.md").splitlines()
+          try:
+              how_start = next(i for i, l in enumerate(readme_lines) if l.strip() == "## How it works")
+          except StopIteration:
+              fail("README.md: '## How it works' heading not found.")
+              how_start = 0
+          how_end = next((i for i in range(how_start + 1, len(readme_lines)) if readme_lines[i].startswith("## ")), len(readme_lines))
+          crate_rows = []
+          for l in readme_lines[how_start + 1:how_end]:
+              s = l.strip()
+              if not s.startswith("|"):
+                  continue
+              if re.match(r"^\|[\s:|-]+\|$", s):
+                  continue
+              cells = [c.strip() for c in s.strip("|").split("|")]
+              if len(cells) >= 2 and cells[0].lower() == "crate":
+                  continue
+              crate_rows.append(cells)
+          crate_names = [r[0] for r in crate_rows if r]
+          crate_dups = {k: v for k, v in Counter(crate_names).items() if v > 1}
+          if not crate_rows:
+              fail("README.md: crate table rows not found under '## How it works'.")
+          if crate_dups:
+              fail(f"README.md: duplicate crate rows in '## How it works': {crate_dups}")
+          exact_crate_dups = {k: v for k, v in Counter(tuple(r) for r in crate_rows).items() if v > 1}
+          if exact_crate_dups:
+              fail(f"README.md: exact duplicate crate table rows: {list(exact_crate_dups)}")
+          notes.append(f"README.md crate table: {len(crate_rows)} rows, 0 duplicate crate names, 0 duplicate rows")
+
+          # 3. CLANCY_FEATURES.md: zero duplicate non-empty lines.
+          feat_lines = [l.strip() for l in read("native/docs/CLANCY_FEATURES.md").splitlines() if l.strip()]
+          feat_dups = {k: v for k, v in Counter(feat_lines).items() if v > 1}
+          if feat_dups:
+              fail(f"native/docs/CLANCY_FEATURES.md: duplicate non-empty lines: {list(feat_dups.items())[:10]}")
+          notes.append(f"native/docs/CLANCY_FEATURES.md: {len(feat_lines)} non-empty lines, 0 duplicate lines")
+
+          # 4. F1_MENU.md: zero duplicate data rows outside the intentional ## Quick section.
+          f1_lines = read("native/docs/F1_MENU.md").splitlines()
+          in_quick = False
+          f1_rows = []
+          for l in f1_lines:
+              s = l.strip()
+              if s == "## Quick":
+                  in_quick = True
+                  continue
+              if in_quick and s.startswith("## "):
+                  in_quick = False
+              if in_quick:
+                  continue
+              if not s.startswith("|") or re.match(r"^\|[\s:|-]+\|$", s):
+                  continue
+              cells = [c.strip() for c in s.strip("|").split("|")]
+              if len(cells) < 3:
+                  continue
+              if cells[0].lower() in ("row", "setting key"):
+                  continue
+              f1_rows.append((cells[0], cells[1], s))
+          f1_keys = [(r[0], r[1]) for r in f1_rows]
+          key_dups = {f"{k[0]} | {k[1]}": v for k, v in Counter(f1_keys).items() if v > 1}
+          if key_dups:
+              fail(f"native/docs/F1_MENU.md: duplicate Row+Setting key table rows outside ## Quick: {key_dups}")
+          line_dups = {k: v for k, v in Counter(r[2] for r in f1_rows).items() if v > 1}
+          if line_dups:
+              fail(f"native/docs/F1_MENU.md: duplicate table rows outside ## Quick: {list(line_dups)[:10]}")
+          notes.append(f"native/docs/F1_MENU.md: {len(f1_rows)} data rows outside ## Quick, 0 duplicate Row+Setting key pairs, 0 duplicate rows")
+
+          # 5. GeForce GTX factual wording in $readme and LEIA-ME.txt.
+          pkg_lines = read("tools/package.ps1").splitlines()
+          open_idx = [i for i, l in enumerate(pkg_lines) if l == "$readme = @'"]
+          if len(open_idx) != 1:
+              fail("tools/package.ps1: $readme opener not uniquely found.")
+              readme_block = ""
+          else:
+              close_idx = next((i for i in range(open_idx[0] + 1, len(pkg_lines)) if pkg_lines[i] == "'@"), None)
+              if close_idx is None:
+                  fail("tools/package.ps1: $readme closing '@ not found.")
+                  readme_block = ""
+              else:
+                  readme_block = "\n".join(pkg_lines[open_idx[0] + 1:close_idx])
+          leia = read("launcher/LEIA-ME.txt")
+          gtx_checks = [
+              ("tools/package.ps1 $readme", readme_block, "GeForce GTX is not supported"),
+              ("launcher/LEIA-ME.txt", leia, "GeForce GTX n\u00e3o \u00e9 suportada"),
+          ]
+          for label, text, negative_phrase in gtx_checks:
+              low = text.lower()
+              if not text:
+                  fail(f"{label}: text is empty.")
+                  continue
+              if "geforce gtx / rtx" in low or re.search(r"gtx\s*/\s*rtx", low):
+                  fail(f"{label}: still contains a 'GeForce GTX / RTX' suggestion.")
+              if negative_phrase not in text:
+                  fail(f"{label}: explicit negative phrase missing: {negative_phrase!r}")
+              gtx_lines = [l for l in text.splitlines() if "gtx" in l.lower()]
+              if not gtx_lines:
+                  fail(f"{label}: no GeForce GTX statement found.")
+              for line in gtx_lines:
+                  if "not supported" not in line.lower() and "n\u00e3o \u00e9 suportada" not in line.lower():
+                      fail(f"{label}: GeForce GTX line does not state it is unsupported: {line.strip()!r}")
+              if "geforce rtx only" not in low and "s\u00f3 placas nvidia geforce rtx" not in low:
+                  fail(f"{label}: explicit RTX-only statement missing.")
+              notes.append(f"{label}: {len(gtx_lines)} GeForce GTX line(s), explicit negative wording present, no 'GeForce GTX / RTX'")
+
+          with open(summary_path, "a", encoding="utf-8") as f:
+              f.write("\n### Documentation links, duplicate tables & factual checks\n\n")
+              for n in notes:
+                  f.write(f"- {n}\n")
+              for msg in failures:
+                  f.write(f"- FAILED: {msg}\n")
+          for n in notes:
+              print("OK: " + n)
+          if failures:
+              for msg in failures:
+                  print(f"::error::{msg}")
+              sys.exit(1)
+          print("All documentation links, duplicate table and GeForce GTX checks passed.")
+          PY
+          python "$RUNNER_TEMP/check_docs_facts.py" "$GITHUB_STEP_SUMMARY"
